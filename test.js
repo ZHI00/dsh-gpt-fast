@@ -1,6 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { apply } from './index.js';
+import { createModelSettings } from './model-settings.js';
 
 test('插件命令、认证路由和请求处理中间件共享全局状态', async (t) => {
   let command;
@@ -9,8 +13,11 @@ test('插件命令、认证路由和请求处理中间件共享全局状态', as
   const cleanups = [];
   const calls = [];
   const originalFetch = globalThis.fetch;
+  const profileDir = mkdtempSync(join(tmpdir(), 'dsh-gpt-fast-test-'));
   globalThis.fetch = async (...args) => { calls.push(args); return new Response('synthetic'); };
   const scope = {
+    profileContext: { dir: profileDir },
+    llm: { async listModels(provider) { assert.equal(provider, 'provider-test'); return [{ id: 'gpt-test', name: 'GPT Test' }, { id: 'gpt-other', name: 'Other' }]; } },
     commands: { register(value) { command = value; return () => {}; } },
     connection: { fetch: { register(value) { routes.set(value.path, value); return () => {}; } } },
     on(event, fn, options) { assert.equal(event, 'llm/stream'); assert.deepEqual(options, { global: true }); middleware = fn; return () => {}; },
@@ -18,17 +25,17 @@ test('插件命令、认证路由和请求处理中间件共享全局状态', as
   };
   const ctx = { inject(_names, fn) { fn(scope); } };
   apply(ctx, { provider: 'provider-test', baseURL: 'https://example.invalid/v1', models: ['gpt-test'] });
-  t.after(() => { for (const cleanup of cleanups.reverse()) cleanup?.(); globalThis.fetch = originalFetch; });
+  t.after(() => { for (const cleanup of cleanups.reverse()) cleanup?.(); globalThis.fetch = originalFetch; rmSync(profileDir, { recursive: true, force: true }); });
   const get = routes.get('/api/dsh-gpt-fast/status');
   const set = routes.get('/api/dsh-gpt-fast/enabled');
   assert.deepEqual(get.methods, ['GET']);
   assert.deepEqual(set.methods, ['POST']);
   assert.equal(set.requestBody, 'streaming');
   const request = (body, type = 'application/json') => new Request('http://localhost/api/dsh-gpt-fast/enabled', { method: 'POST', headers: { 'content-type': type }, body });
-  const makeCall = async () => {
-    const options = { provider: 'provider-test', model: 'gpt-test' };
+  const makeCall = async (model = 'gpt-test', provider = 'provider-test') => {
+    const options = { provider, model };
     const stream = middleware(options, () => (async function* () {
-      yield await fetch('https://example.invalid/v1/responses', { method: 'POST', body: JSON.stringify({ model: 'gpt-test' }) });
+      yield await fetch('https://example.invalid/v1/responses', { method: 'POST', body: JSON.stringify({ model }) });
     })());
     for await (const _ of stream) { /* consume synthetic response */ }
   };
@@ -41,6 +48,20 @@ test('插件命令、认证路由和请求处理中间件共享全局状态', as
   await makeCall();
   assert.equal(JSON.parse(calls.at(-1)[1].body).service_tier, 'priority');
   assert.equal((await (await get.fetch()).json()).injections, 1);
+  const catalog = routes.get('/api/dsh-gpt-fast/catalog');
+  assert.equal((await (await catalog.fetch()).json()).models.length, 2);
+  const models = routes.get('/api/dsh-gpt-fast/models');
+  const modelRequest = (value) => new Request('http://localhost/api/dsh-gpt-fast/models', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(value) });
+  assert.equal((await models.fetch(modelRequest({ models: ['gpt-other'], keywords: ['TERRA'] }))).status, 200);
+  await makeCall('gpt-test');
+  assert.equal(JSON.parse(calls.at(-1)[1].body).service_tier, undefined);
+  await makeCall('gpt-other');
+  assert.equal(JSON.parse(calls.at(-1)[1].body).service_tier, 'priority');
+  await makeCall('gpt-6.1-terra');
+  assert.equal(JSON.parse(calls.at(-1)[1].body).service_tier, 'priority');
+  await makeCall('gpt-6.1-terra', 'another-provider');
+  assert.equal(JSON.parse(calls.at(-1)[1].body).service_tier, undefined);
+  assert.equal((await models.fetch(modelRequest({ models: [], keywords: [''] }))).status, 400);
   assert.match(command.handler({ rawInput: 'off' }).text, /已关闭/);
   assert.equal((await (await get.fetch()).json()).enabled, false);
   assert.equal((await set.fetch(request('{"enabled":"true"}'))).status, 400);
@@ -49,6 +70,15 @@ test('插件命令、认证路由和请求处理中间件共享全局状态', as
   assert.equal((await set.fetch(request('x'.repeat(1025)))).status, 413);
   assert.equal((await set.fetch(request('{"enabled":true}', 'text/plain'))).status, 415);
   assert.equal(command.handler({ rawInput: 'other' }).kind, 'error');
+});
+
+test('模型规则按配置档保存并在重新加载时恢复', (t) => {
+  const profileDir = mkdtempSync(join(tmpdir(), 'dsh-gpt-fast-test-'));
+  t.after(() => rmSync(profileDir, { recursive: true, force: true }));
+  const first = createModelSettings(profileDir, ['gpt-test']);
+  assert.deepEqual(first.get(), { models: ['gpt-test'], keywords: [] });
+  first.save({ models: [], keywords: ['terra'] });
+  assert.deepEqual(createModelSettings(profileDir, ['gpt-test']).get(), { models: [], keywords: ['terra'] });
 });
 
 test('配置缺失时无法启用 Fast', async () => {

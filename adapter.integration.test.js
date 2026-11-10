@@ -1,8 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { join } from 'node:path';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { pathToFileURL } from 'node:url';
 import * as plugin from './index.js';
+import { createModelSettings } from './model-settings.js';
 
 const modules = process.env.DSH_ASAR_NODE_MODULES;
 
@@ -36,13 +39,16 @@ test('已安装 DSH Responses 适配器与 Fast 拦截集成', { skip: !modules 
   };
   const fakeFetch = globalThis.fetch;
   const ctx = new Context();
+  const profileDir = mkdtempSync(join(tmpdir(), 'dsh-gpt-fast-integration-'));
+  createModelSettings(profileDir, [model.id]).save({ models: [], keywords: ['MODEL'] });
+  ctx.provide('profileContext', { dir: profileDir });
   new LlmRuntime(ctx);
   new CommandRuntime(ctx);
   const adapter = new PiAiAdapter({ profiles: () => profiles, resolveApiKey: async () => 'synthetic-only', auth: {} });
   ctx.llm.registerAdapter([model.provider], adapter);
   const fiber = ctx.plugin(plugin, { provider: model.provider, models: [model.id], baseURL: model.baseUrl });
   await fiber;
-  t.after(async () => { await fiber.dispose(); globalThis.fetch = originalFetch; });
+  t.after(async () => { await fiber.dispose(); globalThis.fetch = originalFetch; rmSync(profileDir, { recursive: true, force: true }); });
   const agent = { session: { append() {} } };
   const command = async (action) => {
     const result = await ctx.commands.execute(agent, `/gpt-fast ${action}`, [], new AbortController().signal);

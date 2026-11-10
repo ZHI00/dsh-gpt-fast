@@ -1,5 +1,6 @@
 import { createInterceptor } from './intercept.js';
-import { createStatusHandler, createEnabledHandler } from './control.js';
+import { createStatusHandler, createEnabledHandler, createModelsHandler, createCatalogHandler } from './control.js';
+import { createModelSettings } from './model-settings.js';
 
 export const name = 'dsh-gpt-fast-local';
 
@@ -9,19 +10,24 @@ export function apply(ctx, config = {}) {
   let injections = 0;
   let skipped = 0;
   let failure = '';
+  let modelSettings;
+  let llm;
 
   const configured = config.provider && config.baseURL && Array.isArray(config.models) && config.models.length;
   if (!configured) failure = 'Fast 未配置：请设置供应商、HTTPS 地址和精确模型名。';
 
   if (configured) {
-    ctx.inject?.(['llm'], (scope) => {
+    ctx.inject?.(['llm', 'profileContext'], (scope) => {
       scope.effect(() => {
         let interceptor;
         try {
+          modelSettings = createModelSettings(scope.profileContext.dir, config.models);
+          llm = scope.llm;
           interceptor = createInterceptor({
             provider: config.provider,
             baseURL: config.baseURL,
             models: config.models,
+            matchesModel: (model) => typeof model === 'string' && (modelSettings.get().models.includes(model) || modelSettings.get().keywords.some((keyword) => model.toLowerCase().includes(keyword.toLowerCase()))),
             isEnabled: () => enabled,
             onInject: () => { injections++; },
             onSkip: ({ reason }) => { if (!['disabled', 'method', 'model-mismatch', 'already-priority'].includes(reason)) skipped++; }
@@ -52,7 +58,8 @@ export function apply(ctx, config = {}) {
       enabled,
       injections,
       skipped,
-      models: Array.isArray(config.models) ? config.models : [],
+      models: modelSettings?.get().models ?? (Array.isArray(config.models) ? config.models : []),
+      keywords: modelSettings?.get().keywords ?? [],
       error
     };
   }
@@ -94,5 +101,17 @@ export function apply(ctx, config = {}) {
       requestBody: 'streaming',
       fetch: createEnabledHandler(status, setEnabled)
     }), 'gpt-fast: authenticated control');
+    scope.effect(() => scope.connection.fetch.register({
+      path: '/api/dsh-gpt-fast/catalog',
+      methods: ['GET'],
+      requestBody: 'buffered',
+      fetch: createCatalogHandler(() => llm.listModels(config.provider))
+    }), 'gpt-fast: model catalog');
+    scope.effect(() => scope.connection.fetch.register({
+      path: '/api/dsh-gpt-fast/models',
+      methods: ['POST'],
+      requestBody: 'streaming',
+      fetch: createModelsHandler(status, (value) => modelSettings.save(value))
+    }), 'gpt-fast: model settings');
   });
 }

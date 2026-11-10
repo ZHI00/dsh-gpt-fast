@@ -14,7 +14,7 @@ function hasLossyNumbers(json) {
   return false;
 }
 
-export function createInterceptor({ provider, models, baseURL, isEnabled, onInject, onSkip }) {
+export function createInterceptor({ provider, models, baseURL, isEnabled, matchesModel, onInject, onSkip }) {
   if (typeof provider !== 'string' || !provider || !Array.isArray(models) ||
       !models.length || models.some((model) => typeof model !== 'string' || !model) ||
       typeof isEnabled !== 'function') {
@@ -34,7 +34,7 @@ export function createInterceptor({ provider, models, baseURL, isEnabled, onInje
   let disposed = false;
 
   function middleware(options, next) {
-    const model = options?.provider === provider && allowedModels.has(options?.model) ? options.model : null;
+    const model = options?.provider === provider && (matchesModel ? matchesModel(options?.model) : allowedModels.has(options?.model)) ? options.model : null;
     const makeScope = () => model === null ? null : { active: true, model };
     const initialScope = makeScope();
     let iterable;
