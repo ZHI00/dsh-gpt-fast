@@ -51,15 +51,16 @@ test('插件命令、认证路由和请求处理中间件共享全局状态', as
     })());
     for await (const _ of stream) { /* consume synthetic response */ }
   };
-  assert.match(command.handler({ rawInput: 'status' }).text, /已关闭/);
-  assert.equal((await (await get.fetch()).json()).enabled, false);
-  await makeCall();
-  assert.equal(JSON.parse(calls.at(-1)[1].body).service_tier, undefined);
-  assert.equal((await set.fetch(request('{"enabled":true}'))).status, 200);
   assert.match(command.handler({ rawInput: 'status' }).text, /已开启/);
+  assert.equal((await (await get.fetch()).json()).enabled, true);
   await makeCall();
   assert.equal(JSON.parse(calls.at(-1)[1].body).service_tier, 'priority');
   assert.equal((await (await get.fetch()).json()).injections, 1);
+  assert.equal((await set.fetch(request('{"enabled":false}'))).status, 200);
+  assert.match(command.handler({ rawInput: 'status' }).text, /已关闭/);
+  await makeCall();
+  assert.equal(JSON.parse(calls.at(-1)[1].body).service_tier, undefined);
+  assert.equal((await set.fetch(request('{"enabled":true}'))).status, 200);
   const catalog = routes.get('/api/dsh-gpt-fast/catalog');
   assert.equal((await (await catalog.fetch()).json()).models.length, 2);
   const models = routes.get('/api/dsh-gpt-fast/models');
@@ -99,5 +100,7 @@ test('配置缺失时无法启用 Fast', async () => {
   apply({ inject(_names, fn) { fn(scope); } }, {});
   const result = await routes.get('/api/dsh-gpt-fast/enabled').fetch(new Request('http://localhost', { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{"enabled":true}' }));
   assert.equal(result.status, 503);
-  assert.equal((await result.json()).ready, false);
+  const { ready, enabled } = await result.json();
+  assert.equal(ready, false);
+  assert.equal(enabled, false);
 });

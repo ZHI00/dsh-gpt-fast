@@ -36,6 +36,7 @@ export function apply(ctx, config = {}) {
           const offHeaders = scope.on('llm-pi-ai/request-headers', interceptor.requestHeaders, { global: true });
           failure = '';
           active = true;
+          enabled = true;
           return () => {
             active = false;
             enabled = false;
@@ -74,7 +75,7 @@ export function apply(ctx, config = {}) {
   ctx.inject?.(['commands'], (scope) => {
     scope.effect(() => scope.commands.register({
       name: 'gpt-fast',
-      description: '控制 GPT Fast 请求参数（默认关闭）',
+      description: '控制 GPT Fast 请求参数（默认开启）',
       input: { hint: 'on | off | status' },
       handler: ({ rawInput = '' }) => {
         const action = rawInput.trim().toLowerCase() || 'status';

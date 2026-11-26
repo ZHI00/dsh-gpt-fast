@@ -54,7 +54,8 @@ test('已安装 DSH Responses 适配器更换地址后继续注入 Fast', { skip
     prepareHeaders: (request, headers) => ctx.waterfall('llm-pi-ai/request-headers', request, headers, () => headers)
   });
   ctx.llm.registerAdapter([model.provider], adapter);
-  const fiber = ctx.plugin(plugin, { provider: model.provider, models: [model.id], baseURL: 'https://stale-relay.invalid/v1' });
+  const config = { provider: model.provider, models: [model.id], baseURL: 'https://stale-relay.invalid/v1' };
+  let fiber = ctx.plugin(plugin, config);
   await fiber;
   t.after(async () => { await fiber.dispose(); globalThis.fetch = originalFetch; rmSync(profileDir, { recursive: true, force: true }); });
   const agent = { session: { append() {} } };
@@ -70,18 +71,23 @@ test('已安装 DSH Responses 适配器更换地址后继续注入 Fast', { skip
     assert.equal(chunks.find((chunk) => chunk.type === 'finish')?.reason?.kind, 'stop');
   }
   await run();
-  await command('on');
+  await command('off');
   await run();
+  await command('on');
   profiles = profileAt(newBaseUrl);
   await run();
   await command('off');
   await run();
   assert.deepEqual(requests, [
-    [`${model.baseUrl}/responses`, null],
     [`${model.baseUrl}/responses`, 'priority'],
+    [`${model.baseUrl}/responses`, null],
     [`${newBaseUrl}/responses`, 'priority'],
     [`${newBaseUrl}/responses`, null]
   ]);
   await fiber.dispose();
   assert.equal(globalThis.fetch, fakeFetch);
+  fiber = ctx.plugin(plugin, config);
+  await fiber;
+  await run();
+  assert.deepEqual(requests.at(-1), [`${newBaseUrl}/responses`, 'priority']);
 });
