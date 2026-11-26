@@ -9,7 +9,7 @@ import { createModelSettings } from './model-settings.js';
 
 const modules = process.env.DSH_ASAR_NODE_MODULES;
 
-test('已安装 DSH Responses 适配器与 Fast 拦截集成', { skip: !modules && 'Set DSH_ASAR_NODE_MODULES and run under Electron Node' }, async (t) => {
+test('已安装 DSH Responses 适配器更换地址后继续注入 Fast', { skip: !modules && 'Set DSH_ASAR_NODE_MODULES and run under Electron Node' }, async (t) => {
   const load = (path) => import(pathToFileURL(join(modules, path)).href);
   const { PiAiAdapter } = await load('@deepseek-ai/dsh-llm-pi-ai/lib/index.js');
   const { Context } = await load('@deepseek-ai/cordis/lib/index.js');
@@ -18,15 +18,18 @@ test('已安装 DSH Responses 适配器与 Fast 拦截集成', { skip: !modules 
   const { openAIResponsesApi } = await load('@earendil-works/pi-ai/dist/api/openai-responses.lazy.js');
   const api = openAIResponsesApi();
   const model = { id: 'test-model', name: 'Test', api: 'openai-responses', provider: 'test-provider', baseUrl: 'https://test.invalid/v1', reasoning: false, input: ['text'], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 32000, maxTokens: 512 };
-  const piProvider = { id: model.provider, name: 'Test', auth: { apiKey: { resolve: async ({ credential }) => ({ auth: { apiKey: credential.key } }) } }, getModels: () => [model], stream: (...x) => api.stream(...x), streamSimple: (...x) => api.streamSimple(...x) };
-  const profile = { piProvider, modelErrors: new Map(), configuredMaxTokens: new Map(), streamIdleTimeoutMs: 10000 };
-  const profiles = new Map([[model.provider, profile]]);
+  function profileAt(baseUrl) {
+    const piProvider = { id: model.provider, name: 'Test', auth: { apiKey: { resolve: async ({ credential }) => ({ auth: { apiKey: credential.key } }) } }, getModels: () => [{ ...model, baseUrl }], stream: (...x) => api.stream(...x), streamSimple: (...x) => api.streamSimple(...x) };
+    const profile = { piProvider, modelErrors: new Map(), configuredMaxTokens: new Map(), streamIdleTimeoutMs: 10000 };
+    return new Map([[model.provider, profile]]);
+  }
+  const newBaseUrl = 'https://new-relay.invalid/openai/v1';
+  let profiles = profileAt(model.baseUrl);
   const originalFetch = globalThis.fetch;
-  const tiers = [];
+  const requests = [];
   globalThis.fetch = async (url, init) => {
-    assert.equal(String(url), 'https://test.invalid/v1/responses');
     assert.equal(init.method, 'POST');
-    tiers.push(JSON.parse(init.body).service_tier ?? null);
+    requests.push([String(url), JSON.parse(init.body).service_tier ?? null]);
     const item = { id: 'item_test', type: 'message', role: 'assistant', status: 'completed', content: [{ type: 'output_text', text: 'ok', annotations: [] }] };
     const events = [
       { type: 'response.created', response: { id: 'resp_test' } },
@@ -44,9 +47,14 @@ test('已安装 DSH Responses 适配器与 Fast 拦截集成', { skip: !modules 
   ctx.provide('profileContext', { dir: profileDir });
   new LlmRuntime(ctx);
   new CommandRuntime(ctx);
-  const adapter = new PiAiAdapter({ profiles: () => profiles, resolveApiKey: async () => 'synthetic-only', auth: {} });
+  const adapter = new PiAiAdapter({
+    profiles: () => profiles,
+    resolveApiKey: async () => 'synthetic-only',
+    auth: {},
+    prepareHeaders: (request, headers) => ctx.waterfall('llm-pi-ai/request-headers', request, headers, () => headers)
+  });
   ctx.llm.registerAdapter([model.provider], adapter);
-  const fiber = ctx.plugin(plugin, { provider: model.provider, models: [model.id], baseURL: model.baseUrl });
+  const fiber = ctx.plugin(plugin, { provider: model.provider, models: [model.id], baseURL: 'https://stale-relay.invalid/v1' });
   await fiber;
   t.after(async () => { await fiber.dispose(); globalThis.fetch = originalFetch; rmSync(profileDir, { recursive: true, force: true }); });
   const agent = { session: { append() {} } };
@@ -64,9 +72,16 @@ test('已安装 DSH Responses 适配器与 Fast 拦截集成', { skip: !modules 
   await run();
   await command('on');
   await run();
+  profiles = profileAt(newBaseUrl);
+  await run();
   await command('off');
   await run();
-  assert.deepEqual(tiers, [null, 'priority', null]);
+  assert.deepEqual(requests, [
+    [`${model.baseUrl}/responses`, null],
+    [`${model.baseUrl}/responses`, 'priority'],
+    [`${newBaseUrl}/responses`, 'priority'],
+    [`${newBaseUrl}/responses`, null]
+  ]);
   await fiber.dispose();
   assert.equal(globalThis.fetch, fakeFetch);
 });

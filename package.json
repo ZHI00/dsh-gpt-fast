@@ -1,6 +1,6 @@
 {
   "name": "dsh-gpt-fast-local",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Experimental scoped Fast mode integration for DeepSeek Harness",
   "license": "MIT",
   "private": true,

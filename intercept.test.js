@@ -15,15 +15,21 @@ function setup(t, config = {}, implementation = () => Promise.resolve('fake-resp
   const skipped = [];
   const fake = function (...args) { calls.push({ args, receiver: this }); return implementation(...args); };
   globalThis.fetch = fake;
-  const interceptor = createInterceptor({ provider: 'openai', models: ['gpt-test'], baseURL,
+  const interceptor = createInterceptor({ provider: 'openai', models: ['gpt-test'],
     isEnabled: () => true, onInject: (event) => injected.push(event), onSkip: (event) => skipped.push(event), ...config });
   interceptor.installFetch();
   t.after(() => { interceptor.dispose(); globalThis.fetch = original; });
   return { interceptor, calls, injected, skipped, fake };
 }
 
-function stream(interceptor, fn, opts = options) {
-  return interceptor.middleware(opts, () => (async function* () { yield await fn(); })())[Symbol.asyncIterator]();
+function withEndpoint(interceptor, opts, next, endpointOptions = {}) {
+  return interceptor.middleware(opts, (received) => interceptor.requestHeaders(
+    { ...received, baseURL, ...endpointOptions }, new Headers(), () => next(received)
+  ));
+}
+
+function stream(interceptor, fn, opts = options, endpointOptions) {
+  return withEndpoint(interceptor, opts, () => (async function* () { yield await fn(); })(), endpointOptions)[Symbol.asyncIterator]();
 }
 
 const tick = () => new Promise((resolve) => setImmediate(resolve));
@@ -71,7 +77,7 @@ test('binds asynchronous work started synchronously by next and iterator setup',
   const gate = new Promise((resolve) => { release = resolve; });
   const work = [];
   let nextCalled = false;
-  const iterable = interceptor.middleware(options, (received) => {
+  const iterable = withEndpoint(interceptor, options, (received) => {
     assert.equal(received, options);
     nextCalled = true;
     work.push(gate.then(() => fetch(endpoint, request())));
@@ -98,7 +104,7 @@ test('non-target setup and iterator construction mask an enclosing target scope'
   const gate = new Promise((resolve) => { release = resolve; });
   const work = [];
   const outer = stream(interceptor, async () => {
-    const iterable = interceptor.middleware({ ...options, provider: 'other' }, () => {
+    const iterable = withEndpoint(interceptor, { ...options, provider: 'other' }, () => {
       work.push(gate.then(() => fetch(endpoint, request())));
       return { [Symbol.asyncIterator]() {
         work.push(gate.then(() => fetch(endpoint, request())));
@@ -118,14 +124,14 @@ test('unconsumed and failed initialization do not leave active scopes', async (t
   const { interceptor, calls } = setup(t);
   const work = [];
   const schedule = () => { work.push(Promise.resolve().then(() => fetch(endpoint, request()))); };
-  const unused = interceptor.middleware(options, () => {
+  const unused = withEndpoint(interceptor, options, () => {
     schedule();
     return { [Symbol.asyncIterator]() { schedule(); return { next() { return { done: true }; } }; } };
   });
   unused[Symbol.asyncIterator]();
   const failure = new Error('initialization failure');
-  assert.throws(() => interceptor.middleware(options, () => { schedule(); throw failure; }), (error) => error === failure);
-  const broken = interceptor.middleware(options, () => ({
+  assert.throws(() => withEndpoint(interceptor, options, () => { schedule(); throw failure; }), (error) => error === failure);
+  const broken = withEndpoint(interceptor, options, () => ({
     [Symbol.asyncIterator]() { schedule(); throw failure; }
   }));
   assert.throws(() => broken[Symbol.asyncIterator](), (error) => error === failure);
@@ -140,7 +146,7 @@ test('iterator method getter errors close the scope and preserve the error', asy
   let work;
   const gate = new Promise((resolve) => { release = resolve; });
   const failure = new Error('getter failure');
-  const iterator = interceptor.middleware(options, () => ({
+  const iterator = withEndpoint(interceptor, options, () => ({
     [Symbol.asyncIterator]() {
       work = gate.then(() => fetch(endpoint, request()));
       return { get next() { throw failure; } };
@@ -156,7 +162,7 @@ test('reads enabled state at each request and preserves non-target requests', as
   let enabled = false;
   const { interceptor, calls, skipped } = setup(t, { isEnabled: () => enabled });
   const init = request();
-  const iterator = interceptor.middleware(options, () => (async function* () {
+  const iterator = withEndpoint(interceptor, options, () => (async function* () {
     yield await fetch(endpoint, init);
     enabled = true;
     yield await fetch(`${baseURL}/chat/completions?x=1`, init);
@@ -333,7 +339,7 @@ test('return, completion, and errors deactivate inherited asynchronous work', as
     let background;
     const gate = new Promise((resolve) => { release = resolve; });
     const failure = new Error('iterator failure');
-    const iterator = interceptor.middleware(options, () => (async function* () {
+    const iterator = withEndpoint(interceptor, options, () => (async function* () {
       background = gate.then(() => fetch(endpoint, request()));
       try {
         yield 'first';
@@ -356,7 +362,7 @@ test('return, completion, and errors deactivate inherited asynchronous work', as
 test('throw forwards the same error and cleanup runs in scope', async (t) => {
   const { interceptor, calls } = setup(t);
   const failure = new Error('test');
-  const iterator = interceptor.middleware(options, () => (async function* () {
+  const iterator = withEndpoint(interceptor, options, () => (async function* () {
     try { yield 'ready'; } finally { await fetch(endpoint, request()); }
   })())[Symbol.asyncIterator]();
   await iterator.next();
@@ -392,10 +398,26 @@ test('callbacks cannot break fetch and errors from fetch remain unchanged', asyn
   await assert.rejects(stream(interceptor, () => fetch(endpoint, request())).next(), (error) => error === failure);
 });
 
-test('configuration validation and enabled errors never expose secrets', async (t) => {
+test('uses only the current model endpoint reported by DSH', async (t) => {
+  const { interceptor, calls, injected } = setup(t);
+  const relay = 'https://new-relay.example.test/api/v2';
+  const init = request();
+  const send = (url, endpointOptions) => stream(interceptor, () => fetch(url, init), options, endpointOptions).next();
+  await send(endpoint, { baseURL: relay });
+  await send(`${relay}/responses`, { baseURL: `${relay}/` });
+  await send(endpoint, { provider: 'other' });
+  await send(endpoint, { model: 'other' });
   for (const baseURL of ['http://example.test/v1', 'https://user:password@example.test/v1', 'https://example.test/v1?secret=1', 'not a url']) {
-    assert.throws(() => createInterceptor({ provider: 'p', models: ['m'], baseURL, isEnabled: () => true }), /Invalid baseURL/);
+    await send(endpoint, { baseURL });
   }
+  const unknown = interceptor.middleware(options, () => (async function* () { yield await fetch(endpoint, init); })());
+  for await (const _ of unknown) { /* no endpoint reported by DSH */ }
+  assert.deepEqual(calls.map(({ args }) => JSON.parse(args[1].body).service_tier),
+    [undefined, 'priority', undefined, undefined, undefined, undefined, undefined, undefined, undefined]);
+  assert.equal(injected.length, 1);
+});
+
+test('enabled errors never expose secrets', async (t) => {
   const { interceptor, calls, skipped } = setup(t, { isEnabled() { throw new Error('fake-secret'); } });
   await assert.rejects(stream(interceptor, () => fetch(endpoint, request())).next(), /enabled-error/);
   assert.deepEqual(skipped, [{ reason: 'enabled-error' }]);

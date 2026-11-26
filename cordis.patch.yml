@@ -3,5 +3,4 @@
       name: dsh-gpt-fast-local
       config:
         provider: ""
-        baseURL: ""
         models: []

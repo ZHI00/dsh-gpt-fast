@@ -13,8 +13,8 @@ export function apply(ctx, config = {}) {
   let modelSettings;
   let llm;
 
-  const configured = config.provider && config.baseURL && Array.isArray(config.models) && config.models.length;
-  if (!configured) failure = 'Fast 未配置：请设置供应商、HTTPS 地址和精确模型名。';
+  const configured = config.provider && Array.isArray(config.models) && config.models.length;
+  if (!configured) failure = 'Fast 未配置。请设置供应商和精确模型名。';
 
   if (configured) {
     ctx.inject?.(['llm', 'profileContext'], (scope) => {
@@ -25,7 +25,6 @@ export function apply(ctx, config = {}) {
           llm = scope.llm;
           interceptor = createInterceptor({
             provider: config.provider,
-            baseURL: config.baseURL,
             models: config.models,
             matchesModel: (model) => typeof model === 'string' && (modelSettings.get().models.includes(model) || modelSettings.get().keywords.some((keyword) => model.toLowerCase().includes(keyword.toLowerCase()))),
             isEnabled: () => enabled,
@@ -34,11 +33,13 @@ export function apply(ctx, config = {}) {
           });
           interceptor.installFetch();
           const off = scope.on('llm/stream', interceptor.middleware, { global: true });
+          const offHeaders = scope.on('llm-pi-ai/request-headers', interceptor.requestHeaders, { global: true });
           failure = '';
           active = true;
           return () => {
             active = false;
             enabled = false;
+            offHeaders();
             off();
             interceptor.dispose();
           };

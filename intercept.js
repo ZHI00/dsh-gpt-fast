@@ -14,19 +14,12 @@ function hasLossyNumbers(json) {
   return false;
 }
 
-export function createInterceptor({ provider, models, baseURL, isEnabled, matchesModel, onInject, onSkip }) {
+export function createInterceptor({ provider, models, isEnabled, matchesModel, onInject, onSkip }) {
   if (typeof provider !== 'string' || !provider || !Array.isArray(models) ||
       !models.length || models.some((model) => typeof model !== 'string' || !model) ||
       typeof isEnabled !== 'function') {
     throw new TypeError('Invalid interceptor configuration');
   }
-  let base;
-  try { base = new URL(baseURL); } catch { throw new TypeError('Invalid baseURL'); }
-  if (base.protocol !== 'https:' || base.username || base.password || base.search || base.hash) {
-    throw new TypeError('Invalid baseURL');
-  }
-  const root = base.pathname.replace(/\/+$/, '');
-  const paths = new Set([`${root}/responses`, `${root}/chat/completions`]);
   const allowedModels = new Set(models);
   const storage = new AsyncLocalStorage();
   let wrapper;
@@ -89,6 +82,15 @@ export function createInterceptor({ provider, models, baseURL, isEnabled, matche
     };
   }
 
+  function requestHeaders(request, _headers, next) {
+    const scope = storage.getStore();
+    if (scope?.active && request.provider === provider && request.model === scope.model) {
+      const base = URL.parse(request.baseURL);
+      scope.base = base?.protocol === 'https:' && !base.username && !base.password && !base.search && !base.hash ? base : null;
+    }
+    return next();
+  }
+
   function installFetch() {
     if (disposed) throw new Error('Interceptor is disposed');
     if (wrapper) return wrapper;
@@ -97,7 +99,7 @@ export function createInterceptor({ provider, models, baseURL, isEnabled, matche
     wrapper = function (...args) {
       const forward = () => Reflect.apply(previousFetch, this, args);
       const scope = storage.getStore();
-      if (disposed || !scope?.active) return forward();
+      if (disposed || !scope?.active || !scope.base) return forward();
 
       const [input, init] = args;
       let url;
@@ -105,7 +107,9 @@ export function createInterceptor({ provider, models, baseURL, isEnabled, matche
         const value = typeof input === 'string' || input instanceof URL ? input : input?.url;
         url = new URL(value);
       } catch { return forward(); }
-      if (url.origin !== base.origin || !paths.has(url.pathname)) return forward();
+      if (url.origin !== scope.base.origin) return forward();
+      const root = scope.base.pathname.replace(/\/+$/, '');
+      if (url.pathname !== `${root}/responses` && url.pathname !== `${root}/chat/completions`) return forward();
       const skip = (reason) => { notify(onSkip, reason); return forward(); };
       const reject = (reason) => {
         notify(onSkip, reason);
@@ -163,5 +167,5 @@ export function createInterceptor({ provider, models, baseURL, isEnabled, matche
     if (wrapper && globalThis.fetch === wrapper) globalThis.fetch = previousFetch;
   }
 
-  return { middleware, installFetch, dispose };
+  return { middleware, requestHeaders, installFetch, dispose };
 }

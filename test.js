@@ -9,6 +9,7 @@ import { createModelSettings } from './model-settings.js';
 test('插件命令、认证路由和请求处理中间件共享全局状态', async (t) => {
   let command;
   let middleware;
+  let requestHeaders;
   const routes = new Map();
   const cleanups = [];
   const calls = [];
@@ -20,11 +21,19 @@ test('插件命令、认证路由和请求处理中间件共享全局状态', as
     llm: { async listModels(provider) { assert.equal(provider, 'provider-test'); return [{ id: 'gpt-test', name: 'GPT Test' }, { id: 'gpt-other', name: 'Other' }]; } },
     commands: { register(value) { command = value; return () => {}; } },
     connection: { fetch: { register(value) { routes.set(value.path, value); return () => {}; } } },
-    on(event, fn, options) { assert.equal(event, 'llm/stream'); assert.deepEqual(options, { global: true }); middleware = fn; return () => {}; },
+    on(event, fn, options) {
+      assert.deepEqual(options, { global: true });
+      if (event === 'llm/stream') middleware = fn;
+      else {
+        assert.equal(event, 'llm-pi-ai/request-headers');
+        requestHeaders = fn;
+      }
+      return () => {};
+    },
     effect(fn) { cleanups.push(fn()); }
   };
   const ctx = { inject(_names, fn) { fn(scope); } };
-  apply(ctx, { provider: 'provider-test', baseURL: 'https://example.invalid/v1', models: ['gpt-test'] });
+  apply(ctx, { provider: 'provider-test', models: ['gpt-test'] });
   t.after(() => { for (const cleanup of cleanups.reverse()) cleanup?.(); globalThis.fetch = originalFetch; rmSync(profileDir, { recursive: true, force: true }); });
   const get = routes.get('/api/dsh-gpt-fast/status');
   const set = routes.get('/api/dsh-gpt-fast/enabled');
@@ -35,7 +44,10 @@ test('插件命令、认证路由和请求处理中间件共享全局状态', as
   const makeCall = async (model = 'gpt-test', provider = 'provider-test') => {
     const options = { provider, model };
     const stream = middleware(options, () => (async function* () {
-      yield await fetch('https://example.invalid/v1/responses', { method: 'POST', body: JSON.stringify({ model }) });
+      const baseURL = 'https://example.invalid/v1';
+      const headers = new Headers();
+      assert.equal(requestHeaders({ ...options, baseURL }, headers, () => headers), headers);
+      yield await fetch(`${baseURL}/responses`, { method: 'POST', body: JSON.stringify({ model }) });
     })());
     for await (const _ of stream) { /* consume synthetic response */ }
   };
